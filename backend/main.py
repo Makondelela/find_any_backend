@@ -96,6 +96,11 @@ _handler.setFormatter(logging.Formatter("%(asctime)s - %(levelname)s - %(message
 root_logger.addHandler(_handler)
 log = logging.getLogger(__name__)
 
+
+class Careers24BlockedError(RuntimeError):
+    """Raised when Careers24 refuses scraper requests."""
+
+
 # ══════════════════════════════════════════════════════════════════════════════
 # SCRAPERS
 # ══════════════════════════════════════════════════════════════════════════════
@@ -141,8 +146,9 @@ class Careers24Scraper:
         try:
             r = session.get(url, headers=Careers24Scraper.HEADERS, timeout=25)
             if r.status_code == 403:
-                log.warning(f"  [BLOCKED] 403 — {url}")
-                return None
+                message = f"Careers24 blocked the request with HTTP 403: {url}"
+                log.error(f"  [BLOCKED] 403 — {url}")
+                raise Careers24BlockedError(message)
             if r.status_code != 200:
                 log.warning(f"  [HTTP {r.status_code}] {url}")
                 return None
@@ -174,7 +180,7 @@ class Careers24Scraper:
     @staticmethod
     def parse_cards(soup: BeautifulSoup) -> list[dict]:
         jobs = []
-        cards = soup.select('div.job-card[data-control="job-card"]')
+        cards = soup.select("div.job-card")
         log.info(f"  Found {len(cards)} job cards")
 
         for card in cards:
@@ -182,6 +188,9 @@ class Careers24Scraper:
                 job_id = card.get("data-id", "")
 
                 title_link = card.select_one('a[data-control="vacancy-title"]')
+                if not title_link:
+                    title_heading = card.select_one("a h2")
+                    title_link = title_heading.find_parent("a") if title_heading else None
                 if not title_link:
                     continue
                 h2 = title_link.select_one("h2")
@@ -207,14 +216,14 @@ class Careers24Scraper:
                 if logo_img:
                     company = logo_img.get("alt", "").strip()
                 if not company:
-                    envelope = card.select_one('i[data-title]')
-                    if envelope:
-                        company = envelope.get("data-title", "").strip()
+                    company_el = card.select_one("i[data-title]")
+                    if company_el:
+                        company = company_el.get("data-title", "").strip()
 
                 if not location:
-                    envelope = card.select_one('i[data-location]')
-                    if envelope:
-                        location = envelope.get("data-location", "").strip()
+                    location_el = card.select_one("i[data-location]")
+                    if location_el:
+                        location = location_el.get("data-location", "").strip()
 
                 jobs.append({
                     "title": title,
@@ -279,20 +288,33 @@ class Careers24Scraper:
 
         session = requests.Session()
         log.info("Warming up session ...")
-        Careers24Scraper.get_page(session, Careers24Scraper.BASE_URL)
-        Careers24Scraper.sleep()
-
         all_jobs = []
         seen_keys = set()
 
-        for slug in slugs:
-            jobs = Careers24Scraper.scrape_slug(session, slug)
-            for job in jobs:
-                key = job.get("job_id") or job.get("url") or f"{job['title']}|{job['company']}"
-                if key and key not in seen_keys:
-                    seen_keys.add(key)
-                    all_jobs.append(job)
+        try:
+            Careers24Scraper.get_page(session, Careers24Scraper.BASE_URL)
             Careers24Scraper.sleep()
+
+            for slug in slugs:
+                jobs = Careers24Scraper.scrape_slug(session, slug)
+                for job in jobs:
+                    key = job.get("job_id") or job.get("url") or f"{job['title']}|{job['company']}"
+                    if key and key not in seen_keys:
+                        seen_keys.add(key)
+                        all_jobs.append(job)
+                Careers24Scraper.sleep()
+        except Careers24BlockedError as e:
+            log.error(f"Careers24 scrape failed: {e}")
+            return {
+                "meta": {
+                    "source": "Careers24 ZA",
+                    "failed": True,
+                    "error": str(e),
+                    "total_jobs": 0,
+                    "scraped_at": datetime.now(timezone.utc).isoformat(),
+                },
+                "jobs": [],
+            }
 
         log.info(f"\nTotal unique jobs: {len(all_jobs)}")
 
